@@ -1,0 +1,88 @@
+import { Router } from 'express';
+import { z } from 'zod';
+import { db } from '../db';
+import { orders } from '@shared/schema';
+import { eq, and, isNull, inArray } from 'drizzle-orm';
+import { requireCustomer } from '../mw/requireCustomer';
+
+const router = Router();
+
+// Zod schema for order claim request
+const claimOrdersSchema = z.object({
+  orderIds: z.array(z.string().min(1)).min(1, 'At least one order ID is required')
+});
+
+/**
+ * Guest to Account Order Claim Endpoint
+ * Claims guest orders and associates them with the logged-in user
+ */
+router.post('/claim', requireCustomer, async (req, res) => {
+  const userId = req.session.customerUserId;
+  
+  // Validate request body with Zod
+  const validation = claimOrdersSchema.safeParse(req.body);
+  if (!validation.success) {
+    return res.status(400).json({ 
+      error: 'Invalid request',
+      details: validation.error.errors
+    });
+  }
+  
+  const { orderIds } = validation.data;
+  
+  try {
+    // Start transaction to ensure consistency
+    const result = await db.transaction(async (tx) => {
+      // Find unclaimed orders matching the provided IDs
+      const unclaimedOrders = await tx
+        .select()
+        .from(orders)
+        .where(
+          and(
+            inArray(orders.id, validOrderIds),
+            isNull(orders.userId) // Only claim orders without a user
+          )
+        );
+      
+      if (unclaimedOrders.length === 0) {
+        return { 
+          claimed: 0, 
+          message: 'No eligible orders found to claim.' 
+        };
+      }
+      
+      // Claim the orders by associating them with the user
+      await tx
+        .update(orders)
+        .set({ 
+          userId: userId!,
+          updatedAt: new Date().toISOString()
+        })
+        .where(
+          and(
+            inArray(orders.id, unclaimedOrders.map(o => o.id)),
+            isNull(orders.userId) // Double-check to prevent race conditions
+          )
+        );
+      
+      return {
+        claimed: unclaimedOrders.length,
+        orderIds: unclaimedOrders.map(o => o.id),
+        message: `Successfully claimed ${unclaimedOrders.length} order(s).`
+      };
+    });
+
+    return res.json({
+      success: true,
+      ...result
+    });
+    
+  } catch (error) {
+    // // console.error('[ORDER CLAIM] Error claiming orders:', error);
+    return res.status(500).json({ 
+      error: 'Failed to claim orders. Please try again.' 
+    });
+  }
+});
+
+export default router;
